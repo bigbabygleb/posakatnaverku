@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Жёлтая струя льётся</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: system-ui, Arial, sans-serif;
+    background: #181408;
+    color: #ffe9a0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 14px;
+    gap: 10px;
+  }
+  h1 { font-size: 18px; margin: 0; }
+  .panel {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: center;
+  }
+  button, input[type="file"] {
+    background: #2a2410;
+    color: #ffe9a0;
+    border: 1px solid #a80;
+    border-radius: 8px;
+    padding: 8px 12px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  button:hover { background: #3a3216; }
+  button:active { transform: scale(0.97); }
+  #pourTop { border-color: #fd0; color: #ffea00; }
+  #undo { border-color: #a80; }
+  #clear { border-color: #a33; color: #f99; }
+  #download { border-color: #cc0; color: #ff0; }
+  label { font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  input[type="range"] { accent-color: #fd0; }
+  canvas {
+    max-width: 100%;
+    max-height: 78vh;
+    border-radius: 10px;
+    box-shadow: 0 0 24px rgba(255, 210, 0, 0.28);
+    touch-action: none;
+    cursor: crosshair;
+    user-select: none;
+  }
+  .hint { font-size: 12px; color: #aa8; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>💛 Жёлтая струя льётся</h1>
+
+<div class="panel">
+  <input type="file" id="upload" accept="image/*">
+  <label>Напор <input type="range" id="power" min="6" max="28" value="14"></label>
+  <button id="pourTop">Полить сверху</button>
+  <button id="undo">Отменить</button>
+  <button id="clear">Очистить</button>
+  <button id="download">Скачать</button>
+</div>
+
+<canvas id="canvas" width="800" height="600"></canvas>
+<div class="hint">Зажми мышку/палец — льётся струя с брызгами, пенкой и потёками 💦</div>
+
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+
+const trailCanvas = document.createElement('canvas');
+const tctx = trailCanvas.getContext('2d');
+
+let img = new Image();
+let hasImage = false;
+
+let pouring = false;
+let autoPourUntil = 0;
+let nozzle = { x: 400, y: 100 };
+let lastNozzle = { x: 400, y: 100 };
+let moveVX = 0, moveVY = 0;
+
+let particles = [];
+let drips = [];
+let foams = [];
+let splashes = [];
+let puddles = [];
+
+let undoStack = [];
+let animating = false;
+let lastTime = 0;
+let flowClock = 0;
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+function loadImage(src) {
+  img = new Image();
+  img.onload = () => {
+    const maxW = 900, maxH = 900;
+    const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+    const w = Math.round(img.width * scale);
+    const h = Math.round(img.height * scale);
+
+    canvas.width = trailCanvas.width = w;
+    canvas.height = trailCanvas.height = h;
+    tctx.clearRect(0, 0, w, h);
+
+    particles = [];
+    drips = [];
+    foams = [];
+    splashes = [];
+    puddles = [];
+    undoStack = [];
+    hasImage = true;
+    redrawAll();
+  };
+  img.onerror = () => {
+    hasImage = false;
+    redrawAll();
+  };
+  img.src = src;
+}
+
+loadImage('bg.jpg');
+
+document.getElementById('upload').onchange = e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = ev => loadImage(ev.target.result);
+  reader.readAsDataURL(file);
+};
+
+function getPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left) * (canvas.width / r.width),
+    y: (e.clientY - r.top) * (canvas.height / r.height)
+  };
+}
+
+function pushUndo() {
+  try {
+    undoStack.push(tctx.getImageData(0, 0, trailCanvas.width, trailCanvas.height));
+    if (undoStack.length > 8) undoStack.shift();
+  } catch (_) {}
+}
+
+function startPour(x, y, isAuto) {
+  if (!isAuto) pushUndo();
+  pouring = true;
+  nozzle.x = x;
+  nozzle.y = y;
+  lastNozzle.x = x;
+  lastNozzle.y = y;
+  moveVX = 0; moveVY = 0;
+  spawnFoamAtNozzle(12);
+  startAnimation();
+}
+
+function stopPour() {
+  if (!pouring) return;
+  pouring = false;
+  spawnDripsFrom(nozzle.x, nozzle.y, 6);
+}
+
+function movePour(x, y) {
+  const dx = x - nozzle.x;
+  const dy = y - nozzle.y;
+  moveVX = dx * 0.35;
+  moveVY = dy * 0.35;
+  lastNozzle.x = nozzle.x;
+  lastNozzle.y = nozzle.y;
+  nozzle.x = x;
+  nozzle.y = y;
+}
+
+function emitStream(frame) {
+  const power = +document.getElementById('power').value;
+  const rate = Math.max(3, Math.round(power * 0.38));
+
+  for (let i = 0; i < rate; i++) {
+    const spread = (Math.random() - 0.5) * (power * 0.16);
+    const x = nozzle.x + (Math.random() - 0.5) * power * 0.45;
+    const y = nozzle.y + (Math.random() - 0.5) * power * 0.25;
+
+    const vx = moveVX * 0.25 + spread;
+    const vy = 1.8 + Math.random() * 1.8 + Math.abs(moveVY) * 0.15;
+
+    const r = (power * 0.32) * (0.75 + Math.random() * 0.5);
+
+    particles.push({
+      x, y, px: x, py: y,
+      vx, vy,
+      r,
+      age: 0,
+      maxAge: 90 + Math.random() * 50,
+      wobble: Math.random() * Math.PI * 2,
+      hit: false
+    });
+  }
+
+  if (Math.random() < 0.85) spawnFoamAtNozzle(2 + Math.floor(Math.random() * 3));
+}
+
+function spawnFoamAtNozzle(count) {
+  const power = +document.getElementById('power').value;
+  for (let i = 0; i < count; i++) {
+    foams.push({
+      x: nozzle.x + (Math.random() - 0.5) * power * 0.9,
+      y: nozzle.y + (Math.random() - 0.5) * power * 0.5,
+      vx: (Math.random() - 0.5) * 1.6,
+      vy: -0.4 + Math.random() * 1.2,
+      r: 1.5 + Math.random() * (power * 0.22),
+      life: 1,
+      decay: 0.025 + Math.random() * 0.03
+    });
+  }
+}
+
+function spawnDripsFrom(x, y, count) {
+  for (let i = 0; i < count; i++) {
+    drips.push({
+      x: x + (Math.random() - 0.5) * 18,
+      y: y + (Math.random() - 0.5) * 14,
+      vy: 0.6 + Math.random() * 1.4,
+      r: 2.2 + Math.random() * 3.2,
+      life: 1,
+      decay: 0.0035 + Math.random() * 0.004,
+      wob: Math.random() * 10
+    });
+  }
+}
+
+function spawnSplash(x, y, count, power) {
+  for (let i = 0; i < count; i++) {
+    const a = -Math.PI / 2 + (Math.random() - 0.5) * 2.4;
+    const sp = 1 + Math.random() * (2.5 + power * 0.18);
+    splashes.push({
+      x, y,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp,
+      r: 1 + Math.random() * 2.6,
+      life: 1,
+      decay: 0.03 + Math.random() * 0.03
+    });
+  }
+}
+
+function drawLiquidSegment(c, x1, y1, x2, y2, r, alpha) {
+  const w = r * 2;
+  c.save();
+  c.lineCap = 'round';
+  c.lineJoin = 'round';
+
+  c.strokeStyle = `rgba(145, 100, 0, ${alpha * 0.42})`;
+  c.lineWidth = w + 2.2;
+  c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+
+  c.strokeStyle = `rgba(245, 212, 12, ${alpha * 0.88})`;
+  c.lineWidth = w;
+  c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+
+  c.strokeStyle = `rgba(255, 238, 75, ${alpha * 0.72})`;
+  c.lineWidth = w * 0.62;
+  c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+
+  c.strokeStyle = `rgba(255, 255, 225, ${alpha * 0.55})`;
+  c.lineWidth = Math.max(0.6, w * 0.18);
+  c.beginPath(); c.moveTo(x1 - r * 0.22, y1 - r * 0.22); c.lineTo(x2 - r * 0.22, y2 - r * 0.22); c.stroke();
+
+  c.restore();
+}
+
+function drawDrop(c, x, y, r, alpha) {
+  c.fillStyle = `rgba(145, 100, 0, ${alpha * 0.42})`;
+  c.beginPath(); c.arc(x, y, r + 1.5, 0, Math.PI * 2); c.fill();
+
+  c.fillStyle = `rgba(245, 212, 12, ${alpha * 0.9})`;
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.fill();
+
+  c.fillStyle = `rgba(255, 238, 75, ${alpha * 0.75})`;
+  c.beginPath(); c.arc(x, y, r * 0.62, 0, Math.PI * 2); c.fill();
+
+  c.fillStyle = `rgba(255, 255, 230, ${alpha * 0.85})`;
+  c.beginPath(); c.arc(x - r * 0.3, y - r * 0.3, Math.max(0.4, r * 0.26), 0, Math.PI * 2); c.fill();
+}
+
+// ---- Цельная льющаяся струя (добавлена к эффектам) ----
+function computeCoreStream(now) {
+  const power = +document.getElementById('power').value;
+  const time = now / 1000;
+
+  const w0 = power * 0.62;
+  const v0x = clamp(moveVX * 0.9, -18, 18);
+  const v0y = 5.5 + power * 0.22 + clamp(moveVY * 0.25, -2, 6);
+  const g = 0.52;
+  const v0 = Math.hypot(v0x, v0y);
+
+  const bottomY = canvas.height - 2;
+  const dy = Math.max(0, bottomY - nozzle.y);
+  const disc = v0y * v0y + 2 * g * dy;
+  const tHit = Math.max(0.4, (-v0y + Math.sqrt(Math.max(0, disc))) / g);
+
+  const pts = [];
+  const steps = Math.max(10, Math.min(70, Math.ceil(tHit * 1.1)));
+
+  for (let i = 0; i <= steps; i++) {
+    const t = (i / steps) * tHit;
+
+    // баллистика: вниз под гравитацией + снос по инерции движения
+    const x = nozzle.x + v0x * t;
+    const y = nozzle.y + v0y * t + 0.5 * g * t * t;
+
+    const vy = v0y + g * t;
+    const speed = Math.hypot(v0x, vy);
+
+    // сужение при разгоне (неразрывность) + бегущие волны толщины потока
+    let w = w0 * Math.pow(v0 / Math.max(1.5, speed), 0.42);
+    w *= 1 + 0.085 * Math.sin(t * 2.2 - time * 11.5);
+    w *= 1 + 0.04 * Math.sin(t * 4.7 - time * 18.0 + 1.2);
+    if (t < 0.8) w *= 0.78 + 0.22 * (t / 0.8);
+    w = clamp(w, w0 * 0.32, w0 * 1.12);
+
+    pts.push({ x, y, w });
+  }
+
+  const last = pts[pts.length - 1];
+  const hitBottom = last.y >= bottomY - 4;
+  if (hitBottom) last.y = bottomY;
+
+  return { pts, hitBottom, last, vy: v0y + g * tHit };
+}
+
+function traceStreamPolygon(c, pts) {
+  const n = pts.length;
+  if (n < 2) return;
+
+  const left = [];
+  const right = [];
+
+  for (let i = 0; i < n; i++) {
+    const p = pts[i];
+    const prev = pts[Math.max(0, i - 1)];
+    const next = pts[Math.min(n - 1, i + 1)];
+
+    let tx = next.x - prev.x;
+    let ty = next.y - prev.y;
+    const len = Math.hypot(tx, ty) || 1;
+    tx /= len; ty /= len;
+
+    const nx = -ty, ny = tx;
+    const half = Math.max(0.6, p.w * 0.5);
+
+    left.push({ x: p.x + nx * half, y: p.y + ny * half });
+    right.push({ x: p.x - nx * half, y: p.y - ny * half });
+  }
+
+  c.beginPath();
+  c.moveTo(left[0].x, left[0].y);
+  for (let i = 1; i < n - 1; i++) {
+    const mx = (left[i].x + left[i + 1].x) * 0.5;
+    const my = (left[i].y + left[i + 1].y) * 0.5;
+    c.quadraticCurveTo(left[i].x, left[i].y, mx, my);
+  }
+  c.lineTo(left[n - 1].x, left[n - 1].y);
+
+  c.lineTo(right[n - 1].x, right[n - 1].y);
+  for (let i = n - 2; i >= 1; i--) {
+    const mx = (right[i].x + right[i - 1].x) * 0.5;
+    const my = (right[i].y + right[i - 1].y) * 0.5;
+    c.quadraticCurveTo(right[i].x, right[i].y, mx, my);
+  }
+  c.lineTo(right[0].x, right[0].y);
+  c.closePath();
+}
+
+function drawCoreStream(c, now) {
+  const { pts } = computeCoreStream(now);
+  if (pts.length < 2) return;
+
+  const time = now / 1000;
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+
+  c.save();
+
+  // 1) Мягкая золотистая окантовка
+  traceStreamPolygon(c, pts.map(p => ({ x: p.x, y: p.y, w: p.w * 1.16 })));
+  c.fillStyle = 'rgba(145, 98, 0, 0.36)';
+  c.fill();
+
+  // 2) Основной жёлтый поток
+  traceStreamPolygon(c, pts);
+  const grad = c.createLinearGradient(first.x, first.y, last.x, last.y);
+  grad.addColorStop(0, 'rgba(255, 228, 32, 0.94)');
+  grad.addColorStop(0.5, 'rgba(246, 206, 8, 0.93)');
+  grad.addColorStop(1, 'rgba(255, 226, 36, 0.92)');
+  c.fillStyle = grad;
+  c.fill();
+
+  // 3) Светлое внутреннее ядро
+  traceStreamPolygon(c, pts.map(p => ({
+    x: p.x - p.w * 0.04,
+    y: p.y,
+    w: p.w * 0.62
+  })));
+  c.fillStyle = 'rgba(255, 246, 112, 0.68)';
+  c.fill();
+
+  // 4) Бегущий глянцевый блик вдоль потока
+  traceStreamPolygon(c, pts.map((p, i) => ({
+    x: p.x - p.w * (0.22 + 0.05 * Math.sin(i * 0.6 - time * 14)),
+    y: p.y,
+    w: p.w * 0.17
+  })));
+  c.fillStyle = 'rgba(255, 255, 235, 0.78)';
+  c.fill();
+
+  // 5) Бегущие вниз искры-блики внутри потока
+  const n = pts.length;
+  for (let k = 0; k < 3; k++) {
+    const pos = ((time * 2.6 + k / 3) % 1) * (n - 1);
+    const idx = Math.floor(pos);
+    const p = pts[Math.min(n - 1, idx)];
+    const r = Math.max(1, p.w * 0.18);
+    c.fillStyle = 'rgba(255, 255, 240, 0.65)';
+    c.beginPath();
+    c.ellipse(p.x - p.w * 0.12, p.y, r * 0.7, r * 1.5, 0, 0, Math.PI * 2);
+    c.fill();
+  }
+
+  // Мениски у сопла и в точке падения
+  drawDrop(c, first.x, first.y, first.w * 0.55, 0.96);
+  drawDrop(c, last.x, last.y, last.w * 0.58, 0.95);
+
+  c.restore();
+}
+
+function startAnimation() {
+  if (animating) return;
+  animating = true;
+  lastTime = performance.now();
+  requestAnimationFrame(loop);
+}
+
+function loop(now) {
+  const dt = Math.min(50, now - lastTime);
+  lastTime = now;
+  const frame = dt / 16.67;
+
+  if (now < autoPourUntil) {
+    pouring = true;
+    const cx = canvas.width * (0.5 + 0.12 * Math.sin(now / 600));
+    movePour(cx, canvas.height * 0.08);
+  } else if (pouring && autoPourUntil && now >= autoPourUntil) {
+    autoPourUntil = 0;
+    stopPour();
+  }
+
+  if (pouring) {
+    flowClock += frame;
+    emitStream(frame);
+
+    if (Math.random() < 0.14 * frame) {
+      spawnDripsFrom(
+        nozzle.x + (Math.random() - 0.5) * 22,
+        nozzle.y + 20 + Math.random() * 60,
+        1
+      );
+    }
+
+    // Удар цельной струи о нижний край -> лужица/брызги/рябь
+    const cs = computeCoreStream(now);
+    if (cs.hitBottom) {
+      if (Math.random() < 0.45 * frame) {
+        addPuddle(cs.last.x, canvas.height - 2, cs.last.w * 1.2);
+        spawnSplash(cs.last.x, canvas.height - 3, 2, Math.min(8, cs.vy * 0.35));
+      }
+    }
+  }
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.px = p.x;
+    p.py = p.y;
+
+    p.vy += 0.42 * frame;
+    p.vx += Math.sin(now / 180 + p.wobble) * 0.035 * frame;
+    p.vx *= Math.pow(0.985, frame);
+    p.x += p.vx * frame;
+    p.y += p.vy * frame;
+    p.age += frame;
+
+    if (p.y >= canvas.height - 4) {
+      const bx = p.x;
+      const by = canvas.height - 2;
+
+      drawDrop(tctx, bx, by - 2, p.r * 1.15, 0.75);
+      addPuddle(bx, by, p.r * 1.3);
+
+      spawnSplash(bx, by, 3 + Math.floor(Math.random() * 4), p.vy);
+      if (Math.random() < 0.4) spawnDripsFrom(bx, by - 10, 1);
+
+      particles.splice(i, 1);
+      continue;
+    }
+
+    if (p.age > 5 && p.y > p.py) {
+      const streakR = Math.max(1.1, p.r * 0.62);
+      const a = 0.09 * frame;
+      tctx.strokeStyle = `rgba(145,100,0,${a * 0.5})`;
+      tctx.lineCap = 'round';
+      tctx.lineWidth = streakR * 2 + 1.5;
+      tctx.beginPath(); tctx.moveTo(p.px, p.py); tctx.lineTo(p.x, p.y); tctx.stroke();
+
+      tctx.strokeStyle = `rgba(250,218,15,${a})`;
+      tctx.lineWidth = streakR * 2;
+      tctx.beginPath(); tctx.moveTo(p.px, p.py); tctx.lineTo(p.x, p.y); tctx.stroke();
+
+      tctx.strokeStyle = `rgba(255,255,220,${a * 0.55})`;
+      tctx.lineWidth = Math.max(0.5, streakR * 0.45);
+      tctx.beginPath(); tctx.moveTo(p.px - streakR * 0.25, p.py); tctx.lineTo(p.x - streakR * 0.25, p.y); tctx.stroke();
+    }
+
+    if (p.age > p.maxAge || p.x < -80 || p.x > canvas.width + 80) {
+      particles.splice(i, 1);
+    }
+  }
+
+  for (let i = drips.length - 1; i >= 0; i--) {
+    const d = drips[i];
+    d.vy += 0.16 * frame;
+    d.vy = Math.min(d.vy, 7.5);
+    const ny = d.y + d.vy * frame;
+    const nx = d.x + Math.sin(d.wob + d.y * 0.03) * 0.25 * frame;
+
+    tctx.save();
+    tctx.lineCap = 'round';
+    tctx.strokeStyle = `rgba(145,100,0,0.32)`;
+    tctx.lineWidth = d.r * 2 + 1.8;
+    tctx.beginPath(); tctx.moveTo(d.x, d.y); tctx.lineTo(nx, ny); tctx.stroke();
+
+    tctx.strokeStyle = `rgba(246,213,14,0.78)`;
+    tctx.lineWidth = d.r * 2;
+    tctx.beginPath(); tctx.moveTo(d.x, d.y); tctx.lineTo(nx, ny); tctx.stroke();
+
+    tctx.strokeStyle = `rgba(255,240,90,0.6)`;
+    tctx.lineWidth = d.r * 1.1;
+    tctx.beginPath(); tctx.moveTo(d.x, d.y); tctx.lineTo(nx, ny); tctx.stroke();
+
+    tctx.strokeStyle = `rgba(255,255,230,0.7)`;
+    tctx.lineWidth = Math.max(0.5, d.r * 0.35);
+    tctx.beginPath(); tctx.moveTo(d.x - d.r * 0.3, d.y); tctx.lineTo(nx - d.r * 0.3, ny); tctx.stroke();
+    tctx.restore();
+
+    d.x = nx; d.y = ny;
+    d.life -= d.decay * frame;
+
+    if (d.y >= canvas.height - 4) {
+      addPuddle(d.x, canvas.height - 2, d.r * 1.5);
+      spawnSplash(d.x, canvas.height - 3, 4, 3);
+      drips.splice(i, 1);
+      continue;
+    }
+
+    if (d.life <= 0) drips.splice(i, 1);
+  }
+
+  for (let i = foams.length - 1; i >= 0; i--) {
+    const f = foams[i];
+    f.x += f.vx * frame;
+    f.y += f.vy * frame;
+    f.vy += 0.05 * frame;
+    f.life -= f.decay * frame;
+    if (f.life <= 0) foams.splice(i, 1);
+  }
+
+  for (let i = splashes.length - 1; i >= 0; i--) {
+    const s = splashes[i];
+    s.x += s.vx * frame;
+    s.y += s.vy * frame;
+    s.vy += 0.28 * frame;
+    s.life -= s.decay * frame;
+    if (s.life <= 0) splashes.splice(i, 1);
+  }
+
+  for (let i = puddles.length - 1; i >= 0; i--) {
+    const pu = puddles[i];
+    pu.r += 0.12 * frame;
+    pu.life -= 0.0008 * frame;
+    if (pu.life <= 0) puddles.splice(i, 1);
+  }
+
+  renderFrame(now);
+
+  if (pouring || particles.length || drips.length || foams.length || splashes.length || puddles.length || now < autoPourUntil) {
+    requestAnimationFrame(loop);
+  } else {
+    animating = false;
+  }
+}
+
+function addPuddle(x, y, r) {
+  puddles.push({ x, y, r: r * 2, life: 1 });
+  const g = tctx.createRadialGradient(x, y, 0, x, y, r * 3.2);
+  g.addColorStop(0, 'rgba(255,235,70,0.55)');
+  g.addColorStop(0.6, 'rgba(235,195,10,0.38)');
+  g.addColorStop(1, 'rgba(180,130,0,0)');
+  tctx.fillStyle = g;
+  tctx.beginPath();
+  tctx.ellipse(x, y, r * 3.2, r * 1.3, 0, 0, Math.PI * 2);
+  tctx.fill();
+}
+
+function redrawAll() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (hasImage) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  else {
+    ctx.fillStyle = '#14120a';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  ctx.drawImage(trailCanvas, 0, 0);
+}
+
+function renderFrame(now) {
+  redrawAll();
+
+  for (const pu of puddles) {
+    const g = ctx.createRadialGradient(pu.x, pu.y, 0, pu.x, pu.y, pu.r * 2.4);
+    g.addColorStop(0, `rgba(255,240,90,${0.35 * pu.life})`);
+    g.addColorStop(1, 'rgba(255,210,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(pu.x, pu.y, pu.r * 2.4, pu.r * 1.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Цельная основная струя (под брызгами и пенкой)
+  if (pouring) {
+    drawCoreStream(ctx, now);
+  }
+
+  for (const p of particles) {
+    const a = clamp(1 - p.age / p.maxAge, 0.18, 0.95);
+    drawLiquidSegment(ctx, p.px, p.py, p.x, p.y, p.r, a);
+  }
+
+  if (pouring) {
+    const pulse = 0.75 + 0.25 * Math.sin(now / 70);
+    const power = +document.getElementById('power').value;
+
+    const g = ctx.createRadialGradient(nozzle.x, nozzle.y, 0, nozzle.x, nozzle.y, power * 2.2 * pulse);
+    g.addColorStop(0, 'rgba(255,248,120,0.55)');
+    g.addColorStop(0.5, 'rgba(255,220,0,0.22)');
+    g.addColorStop(1, 'rgba(255,200,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(nozzle.x, nozzle.y, power * 2.2 * pulse, 0, Math.PI * 2); ctx.fill();
+
+    drawDrop(ctx, nozzle.x, nozzle.y, power * 0.38 * pulse, 0.95);
+  }
+
+  for (const f of foams) {
+    const a = f.life * 0.85;
+    ctx.fillStyle = `rgba(155,115,0,${a * 0.35})`;
+    ctx.beginPath(); ctx.arc(f.x, f.y, f.r + 1, 0, Math.PI * 2); ctx.fill();
+
+    ctx.fillStyle = `rgba(255,250,190,${a * 0.85})`;
+    ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2); ctx.fill();
+
+    ctx.fillStyle = `rgba(255,255,255,${a})`;
+    ctx.beginPath(); ctx.arc(f.x - f.r * 0.3, f.y - f.r * 0.3, Math.max(0.4, f.r * 0.35), 0, Math.PI * 2); ctx.fill();
+  }
+
+  for (const s of splashes) {
+    const a = s.life * 0.9;
+    drawDrop(ctx, s.x, s.y, s.r, a);
+  }
+}
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  autoPourUntil = 0;
+  const p = getPos(e);
+  startPour(p.x, p.y, false);
+  if (canvas.setPointerCapture) {
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  }
+});
+
+canvas.addEventListener('pointermove', e => {
+  const p = getPos(e);
+  if (pouring) {
+    e.preventDefault();
+    movePour(p.x, p.y);
+  } else {
+    nozzle.x = p.x;
+    nozzle.y = p.y;
+  }
+});
+
+window.addEventListener('pointerup', () => stopPour());
+window.addEventListener('pointercancel', () => stopPour());
+window.addEventListener('blur', () => stopPour());
+
+document.getElementById('pourTop').onclick = () => {
+  pushUndo();
+  autoPourUntil = performance.now() + 3500;
+  nozzle.x = canvas.width * 0.5;
+  nozzle.y = canvas.height * 0.08;
+  lastNozzle.x = nozzle.x;
+  lastNozzle.y = nozzle.y;
+  pouring = true;
+  spawnFoamAtNozzle(18);
+  startAnimation();
+};
+
+document.getElementById('undo').onclick = () => {
+  if (!undoStack.length) return;
+  const snap = undoStack.pop();
+  tctx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+  tctx.putImageData(snap, 0, 0);
+  particles = [];
+  drips = [];
+  foams = [];
+  splashes = [];
+  puddles = [];
+  redrawAll();
+};
+
+document.getElementById('clear').onclick = () => {
+  pushUndo();
+  particles = [];
+  drips = [];
+  foams = [];
+  splashes = [];
+  puddles = [];
+  pouring = false;
+  autoPourUntil = 0;
+  tctx.clearRect(0, 0, trailCanvas.width, trailCanvas.height);
+  redrawAll();
+};
+
+document.getElementById('download').onclick = () => {
+  const out = document.createElement('canvas');
+  out.width = canvas.width;
+  out.height = canvas.height;
+  const octx = out.getContext('2d');
+
+  if (hasImage) octx.drawImage(img, 0, 0, out.width, out.height);
+  else {
+    octx.fillStyle = '#14120a';
+    octx.fillRect(0, 0, out.width, out.height);
+  }
+
+  octx.drawImage(trailCanvas, 0, 0);
+
+  if (pouring) {
+    drawCoreStream(octx, performance.now());
+  }
+
+  for (const p of particles) {
+    const a = clamp(1 - p.age / p.maxAge, 0.18, 0.95);
+    drawLiquidSegment(octx, p.px, p.py, p.x, p.y, p.r, a);
+  }
+
+  const link = document.createElement('a');
+  link.download = 'yellow-pour.png';
+  link.href = out.toDataURL('image/png');
+  link.click();
+};
+</script>
+</body>
+</html>
